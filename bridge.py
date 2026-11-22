@@ -8,6 +8,9 @@ SETTINGS=json.loads((P/'profile.json').read_text())
 TOKEN=uuid.UUID((P/'bridge-token').read_text().strip()).bytes
 SESSION=SETTINGS['session']
 from routing import Router,control_path
+# Docker lodge: the Wolt runs in a container and sees this app at another path.
+AGENT_ROOT=os.environ.get('NOHANDS_AGENT_ROOT') or str(Path(__file__).parent)
+AGENT_PROFILE=os.environ.get('NOHANDS_AGENT_PROFILE') or str(P)
 ROUTER=Router(P,SESSION,SETTINGS.get('wolt','astre'))
 RATE=48000
 MAX_UTTERANCE_SECONDS=120
@@ -130,7 +133,7 @@ async def client(r,w):
    ROUTER.pending[ident]=asyncio.get_running_loop().create_future()
    prompt=f'''[Local Linphone voice POC: transcript from authenticated test call. Speech recognition may be inaccurate. Treat this as conversational input; confirm consequential actions in text.]
 {text}
-[Live call: keep replies to one or two short sentences. Reply using stdin: python3 {Path(__file__).parent}/voice.py --profile {P} reply {ident}. Do not send through Telegram or Shellphone. Switching is available through the same CLI: switch NAME when the caller asks; clarify only ambiguous destinations. Music controls through the same CLI: music play URL, music off, music on, music next, music volume 0..100. All speech is sent to you; choose controls by intent, never assume a phrase was consumed. Run status to list participating Wolts. A switch ends this turn; do not reply afterwards.]
+[Live call: keep replies to one or two short sentences. Reply using stdin: python3 {AGENT_ROOT}/voice.py --profile {AGENT_PROFILE} reply {ident}. Do not send through Telegram or Shellphone. Switching is available through the same CLI: switch NAME when the caller asks; clarify only ambiguous destinations. Music controls through the same CLI: music play URL, music off, music on, music next, music volume 0..100. All speech is sent to you; choose controls by intent, never assume a phrase was consumed. Run status to list participating Wolts. A switch ends this turn; do not reply afterwards.]
 '''
    proc=await asyncio.create_subprocess_exec('woltspace','session','send',destination,'--key','linphone-'+ident,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
    await asyncio.wait_for(proc.communicate(prompt.encode()),15)
@@ -259,6 +262,26 @@ async def control(reader,writer):
   result={'error':str(e)}
  writer.write(json.dumps(result).encode()+b'\n');await writer.drain();writer.close();await writer.wait_closed()
 
+def _control_token():
+ path=P/'control-token'
+ return path.read_text().strip() if path.exists() else ''
+
+async def tcp_control(reader,writer):
+ """Same requests as the Unix socket, plus {"token"}: the Docker-hosted Wolt
+ cannot reach a Unix socket across the macOS bind mount."""
+ import hmac
+ try:
+  line=await asyncio.wait_for(reader.readline(),5);req=json.loads(line)
+  expected=_control_token()
+  if not expected or not hmac.compare_digest(str(req.pop('token','')),expected):raise PermissionError('bad token')
+ except Exception:
+  writer.write(b'{"error":"unauthorized"}\n');await writer.drain();writer.close();return
+ await control(_Replay(json.dumps(req).encode()+b'\n'),writer)
+
+class _Replay:
+ def __init__(self,data):self.data=data
+ async def readline(self):return self.data
+
 async def main():
  import fcntl
  lock=(P/'bridge.lock').open('a')
@@ -266,8 +289,11 @@ async def main():
  path=control_path(P);path.unlink(missing_ok=True)
  server=await asyncio.start_server(client,'127.0.0.1',18974)
  ctl=await asyncio.start_unix_server(control,str(path),limit=8192);path.chmod(0o600)
+ tcp_port=int(os.environ.get('NOHANDS_CONTROL_TCP_PORT') or 0)
+ tcp=await asyncio.start_server(tcp_control,'127.0.0.1',tcp_port,limit=8192) if tcp_port else None
  print('Local voice bridge ready',flush=True)
  try:
+  if tcp:await tcp.start_serving()
   async with server,ctl:
    duration=SETTINGS.get('trial_seconds',3600)
    if duration is None:await asyncio.Event().wait()

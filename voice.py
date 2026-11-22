@@ -3,9 +3,22 @@ import argparse,json,socket,sys
 from pathlib import Path
 from routing import control_path
 
+def _tcp_target(profile):
+ # Docker lodge: a containerised Wolt reaches the Mac bridge over loopback TCP.
+ cfg=Path(profile)/'control-tcp.json'
+ if not cfg.exists():return None
+ c=json.loads(cfg.read_text());token=(Path(profile)/'control-token').read_text().strip()
+ host='host.docker.internal' if Path('/.dockerenv').exists() else '127.0.0.1'
+ return (host,int(c['port'])),token
+
 def call(profile,request):
- with socket.socket(socket.AF_UNIX) as sock:
-  sock.settimeout(5);sock.connect(str(control_path(profile)))
+ try:
+  sock=socket.socket(socket.AF_UNIX);sock.settimeout(5);sock.connect(str(control_path(profile)))
+ except OSError:
+  target=_tcp_target(profile)
+  if target is None:raise
+  sock=socket.create_connection(target[0],timeout=5);request={**request,'token':target[1]}
+ with sock:
   sock.sendall(json.dumps(request).encode()+b'\n')
   data=b''
   while not data.endswith(b'\n'):
