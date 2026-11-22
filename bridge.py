@@ -14,6 +14,13 @@ AGENT_PROFILE=os.environ.get('NOHANDS_AGENT_PROFILE') or str(P)
 ROUTER=Router(P,SESSION,SETTINGS.get('wolt','astre'))
 RATE=48000
 MAX_UTTERANCE_SECONDS=120
+# Noise tolerance (Docker-lodge fork): background noise should not stop the Wolt mid-answer.
+MIN_VOICED_S=.4                                                          # speech needed to start a turn
+BARGE_IN_S=float(os.environ.get('NOHANDS_BARGE_IN_SECONDS') or 1.0)      # ...to duck the Wolt while it talks
+BARGE_IN_MIN_WORDS=int(os.environ.get('NOHANDS_BARGE_IN_MIN_WORDS') or 3) # ...to cancel its answer
+NOISE_GATE=float(os.environ.get('NOHANDS_NOISE_GATE') or 2.0)            # voice must be this many x the noise floor
+GATE_MIN_RMS=float(os.environ.get('NOHANDS_GATE_MIN_RMS') or 150)
+STOP_WORDS={'stop','arrête','arrete','attends','attend','chut','pause','milo','tais-toi','silence','wait','hold'}  # always interrupt
 busy=False
 RADIO=None
 EVENTS=None
@@ -55,6 +62,8 @@ async def client(r,w):
  radio=Radio()
  log=None;end_reason="unknown";rms_values=[];rms_at=time.monotonic();turn_started={}
  music_on=True; style=0; outgoing=asyncio.Queue(); user_speaking=False; interrupted=False
+ state={'voice_out':0.0,'floor':50.0,'during_playback':False}
+ def wolt_talking():return time.monotonic()-state['voice_out']<.6
  async def interrupt(reason="speech",cancel_turn=True):
   nonlocal task,playback_epoch
   if not cancel_turn:
@@ -92,7 +101,7 @@ async def client(r,w):
    if now-last_sent>.05 and log:log.emit('sender_gap',gap_ms=round((now-last_sent)*1000,2))
    data=voice.tobytes();w.write(bytes([22])+struct.pack('!H',len(data))+data);await w.drain()
    last_sent=time.monotonic()
-   if part is not None:outgoing.task_done()
+   if part is not None:outgoing.task_done();state['voice_out']=last_sent
    index+=1;deadline+=.02
    await asyncio.sleep(max(0,deadline-asyncio.get_running_loop().time()))
    if asyncio.get_running_loop().time()-deadline>.1:deadline=asyncio.get_running_loop().time()
@@ -166,7 +175,7 @@ async def client(r,w):
     if log:log.emit("turn_end",turn=ident,latency_ms=round((time.monotonic()-turn_started.pop(ident,time.monotonic()))*1000))
    if reply:reply.unlink(missing_ok=True)
    accepting=True
- async def recognize(pcm):
+ async def recognize(pcm,during_playback=False):
   nonlocal task
   generation=ROUTER.generation;started=time.monotonic()
   try:
@@ -176,6 +185,9 @@ async def client(r,w):
    if generation!=ROUTER.generation:return
    if not text:
     log.emit('noise_ignored',pending_preserved=bool(ROUTER.pending));return
+   words=[w.strip('.,!?;:').lower() for w in text.split()]
+   if during_playback and len(words)<BARGE_IN_MIN_WORDS and not STOP_WORDS.intersection(words):
+    log.emit('noise_ignored',reason='short_during_playback',words=len(words),pending_preserved=bool(ROUTER.pending));return
    await interrupt('recognized_utterance')
    task=asyncio.create_task(turn(pcm,text))
   except asyncio.CancelledError:raise
@@ -184,7 +196,7 @@ async def client(r,w):
   head=await asyncio.wait_for(r.readexactly(3),5);kind,n=struct.unpack('!BH',head)
   if kind!=1 or n!=16 or await r.readexactly(16)!=TOKEN or busy:return
   from events import Events
-  log=Events(P);EVENTS=log;log.emit("call_start",wolt=ROUTER.selected,detector="webrtcvad",vad_mode=3,min_voiced=.4,silence_threshold=1.1)
+  log=Events(P);EVENTS=log;log.emit("call_start",wolt=ROUTER.selected,detector="webrtcvad",vad_mode=3,min_voiced=MIN_VOICED_S,barge_in=BARGE_IN_S,barge_in_min_words=BARGE_IN_MIN_WORDS,noise_gate=NOISE_GATE,silence_threshold=1.1)
   busy=True;active=True;RADIO=radio
   mixer=asyncio.create_task(mix())
   watcher=asyncio.create_task(watch_route())
@@ -205,11 +217,13 @@ async def client(r,w):
      log.emit("input_level",minimum=round(min(rms_values),1),average=round(sum(rms_values)/len(rms_values),1),maximum=round(max(rms_values),1),frames=len(rms_values),vad_frames=vad_frames,vad_positive=vad_positive,voiced_seconds=round(voiced,3),silence_seconds=round(silence,3))
      rms_values=[];rms_at=time.monotonic();vad_frames=0;vad_positive=0
     duration=n/96000
-    is_speech=vad.is_speech(data,RATE);vad_frames+=1;vad_positive+=int(is_speech)
+    is_speech=vad.is_speech(data,RATE) and rms>max(NOISE_GATE*state['floor'],GATE_MIN_RMS);vad_frames+=1;vad_positive+=int(is_speech)
+    if not is_speech:state['floor']=.97*state['floor']+.03*rms
     if is_speech:
      speech_run+=duration;max_speech_run=max(max_speech_run,speech_run)
+     if not chunks:state['during_playback']=wolt_talking()
      voiced+=duration;silence=0;chunks.append(data);user_speaking=True
-     if speech_run>=.4 and not interrupted:
+     if speech_run>=(BARGE_IN_S if wolt_talking() else MIN_VOICED_S) and not interrupted:
       interrupted=True;await interrupt(cancel_turn=False)
     else:
      speech_run=0
@@ -217,9 +231,9 @@ async def client(r,w):
     if chunks and (silence>1.1 or sum(map(len,chunks))>=MAX_UTTERANCE_SECONDS*RATE*2):
      log.emit('utterance_end',voiced_seconds=round(voiced,3),silence_seconds=round(silence,3))
      pcm=b''.join(chunks);chunks=[];user_speaking=False;interrupted=False
-     if max_speech_run>=.4:
+     if max_speech_run>=(BARGE_IN_S if state['during_playback'] else MIN_VOICED_S):
       if recognizer:recognizer.cancel();await asyncio.gather(recognizer,return_exceptions=True)
-      recognizer=asyncio.create_task(recognize(pcm))
+      recognizer=asyncio.create_task(recognize(pcm,state['during_playback']))
      voiced=0;silence=0;speech_run=0;max_speech_run=0
  except (asyncio.IncompleteReadError,ConnectionError,asyncio.TimeoutError) as e:
   end_reason=type(e).__name__
