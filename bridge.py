@@ -12,6 +12,10 @@ from routing import Router,control_path
 AGENT_ROOT=os.environ.get('NOHANDS_AGENT_ROOT') or str(Path(__file__).parent)
 AGENT_PROFILE=os.environ.get('NOHANDS_AGENT_PROFILE') or str(P)
 ROUTER=Router(P,SESSION,SETTINGS.get('wolt','astre'))
+# Dedicated lines: lines.json maps an extra AudioSocket token to a route, so one
+# extension rings a given Wolt directly. The main token always starts on the keeper.
+LINES={uuid.UUID(k).bytes:v for k,v in (json.loads((P/'lines.json').read_text()) if (P/'lines.json').exists() else {}).items()}
+MAIN_LINE={'route':SETTINGS.get('wolt') if SETTINGS.get('wolt') in ROUTER.routes else next(iter(ROUTER.routes)),'greeting':'Welcome to Shellphone!'}
 RATE=48000
 MAX_UTTERANCE_SECONDS=120
 # Noise tolerance (Docker-lodge fork): background noise should not stop the Wolt mid-answer.
@@ -22,7 +26,7 @@ NOISE_GATE=float(os.environ.get('NOHANDS_NOISE_GATE') or 2.0)            # voice
 GATE_MIN_RMS=float(os.environ.get('NOHANDS_GATE_MIN_RMS') or 150)
 DUCK_GAIN=float(os.environ.get('NOHANDS_DUCK_GAIN') or 1.0)      # Wolt volume while someone talks over it (1 = no duck)
 REPLY_WAIT_S=float(os.environ.get('NOHANDS_REPLY_WAIT_SECONDS') or 1.5)  # max wait for quiet before a ready reply plays
-STOP_WORDS={'stop','arrête','arrete','attends','attend','chut','pause','milo','tais-toi','silence','wait','hold'}  # always interrupt
+STOP_WORDS={'stop','arrête','arrete','attends','attend','chut','pause','milo','jules','tais-toi','silence','wait','hold'}  # always interrupt
 busy=False
 RADIO=None
 EVENTS=None
@@ -209,13 +213,17 @@ async def client(r,w):
   except Exception as e:log.emit('asr_error',error=type(e).__name__)
  try:
   head=await asyncio.wait_for(r.readexactly(3),5);kind,n=struct.unpack('!BH',head)
-  if kind!=1 or n!=16 or await r.readexactly(16)!=TOKEN or busy:return
+  if kind!=1 or n!=16:return
+  token=await r.readexactly(16)
+  line=MAIN_LINE if token==TOKEN else LINES.get(token)
+  if line is None or busy:return
+  if ROUTER.selected!=line['route']:ROUTER.switch(line['route'])
   from events import Events
-  log=Events(P);EVENTS=log;log.emit("call_start",wolt=ROUTER.selected,detector="webrtcvad",vad_mode=3,min_voiced=MIN_VOICED_S,barge_in=BARGE_IN_S,barge_in_min_words=BARGE_IN_MIN_WORDS,noise_gate=NOISE_GATE,silence_threshold=1.1)
+  log=Events(P);EVENTS=log;log.emit("call_start",wolt=ROUTER.selected,line=line['route'],detector="webrtcvad",vad_mode=3,min_voiced=MIN_VOICED_S,barge_in=BARGE_IN_S,barge_in_min_words=BARGE_IN_MIN_WORDS,noise_gate=NOISE_GATE,silence_threshold=1.1)
   busy=True;active=True;RADIO=radio
   mixer=asyncio.create_task(mix())
   watcher=asyncio.create_task(watch_route())
-  task=asyncio.create_task(say('Welcome to Shellphone!'))
+  task=asyncio.create_task(say(line.get('greeting') or 'Welcome to Shellphone!'))
   while True:
    h=await asyncio.wait_for(r.readexactly(3),30);kind,n=struct.unpack('!BH',h)
    if n>19200:
@@ -246,7 +254,7 @@ async def client(r,w):
     if chunks and (silence>1.1 or sum(map(len,chunks))>=MAX_UTTERANCE_SECONDS*RATE*2):
      log.emit('utterance_end',voiced_seconds=round(voiced,3),silence_seconds=round(silence,3))
      pcm=b''.join(chunks);chunks=[];user_speaking=False;interrupted=False
-     if max_speech_run>=(BARGE_IN_S if state['during_playback'] else MIN_VOICED_S):
+     if (voiced if state['during_playback'] else max_speech_run)>=(BARGE_IN_S if state['during_playback'] else MIN_VOICED_S):
       if recognizer:recognizer.cancel();await asyncio.gather(recognizer,return_exceptions=True)
       recognizer=asyncio.create_task(recognize(pcm,state['during_playback']))
      voiced=0;silence=0;speech_run=0;max_speech_run=0
