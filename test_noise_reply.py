@@ -40,6 +40,7 @@ async def test():
    for _ in range(count):
     d=struct.pack('<h',level)*960;w.write(b'\x16\x07\x80'+d);await w.drain();await asyncio.sleep(.02)
   await asyncio.sleep(.15)
+ await asyncio.sleep(6.5)  # let the greeting finish: speech over it is held, not a new turn
  await utterance();assert len(m.ROUTER.pending)==1
  old=next(iter(m.ROUTER.pending));future=m.ROUTER.pending[old]
  await utterance();assert m.ROUTER.pending.get(old) is future and not future.done(),'empty ASR cancelled reply'
