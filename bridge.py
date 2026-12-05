@@ -24,6 +24,7 @@ MODE_CONTROL=None
 ISOLATION=None
 CHIMES=None
 CALL_ID=None
+CONNECTOR=None
 RECORDING=None
 RECORD_CONTROL=None
 SWITCH_CONTROL=None
@@ -237,13 +238,18 @@ async def client(r,w):
 '''
    if arrival:
     prompt=f'[Live-call handoff: the caller asked to speak with {route_name}. Introduce yourself in one short sentence; do not perform any other action. Reply using stdin: python3 {Path(__file__).parent}/voice.py --profile {P} reply {ident}. Your reply confirms this session is responsive. Do not use say or switch for this greeting.]'
-   proc=None
-   proc=await asyncio.create_subprocess_exec('woltspace','session','send',destination,'--key','linphone-'+ident,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
-   try:await asyncio.wait_for(proc.communicate(prompt.encode()),15)
-   finally:
-    if proc.returncode is None:
-     proc.kill();await proc.wait()
-   if proc.returncode:raise RuntimeError('delivery')
+   if CONNECTOR:
+    instructions = f'Live Linphone call. Keep the spoken answer brief. To list switch targets use python3 {Path(__file__).parent}/voice.py --profile {P} sessions. To switch on caller request use the same CLI with pick SESSION. After switching do not answer the old turn. Confirm consequential requests in text.'
+    question = 'Introduce yourself in one sentence.' if arrival else text
+    await CONNECTOR.dispatch(CALL_ID,ident,destination,instructions+'\n'+question,ROUTER.pending[ident])
+   else:
+    proc=None
+    proc=await asyncio.create_subprocess_exec('woltspace','session','send',destination,'--key','linphone-'+ident,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+    try:await asyncio.wait_for(proc.communicate(prompt.encode()),15)
+    finally:
+     if proc.returncode is None:
+      proc.kill();await proc.wait()
+    if proc.returncode:raise RuntimeError('delivery')
    if not arrival:await cue('sent')
    if log:log.emit('turn_sent',turn=ident,wolt=route_name)
    print('Voice turn delivered; awaiting reply',flush=True)
@@ -252,7 +258,7 @@ async def client(r,w):
      if not answer.strip():raise ValueError('empty_greeting')
      handoff_state['state']='connected';metadata('handoff_connected',wolt=route_name)
      await cue('connected');await outgoing.join()
-     await say(f'Switched to {route_name}.')
+     await say(f'Switched to {destination if CONNECTOR else route_name}.')
     await say(answer,ROUTER.routes[route_name]['voice'])
     if arrival:handoff_state['state']='complete'
    for _ in range(max(1,int(HANDOFF_WAIT_SECONDS*2)) if arrival else 240):
@@ -260,7 +266,7 @@ async def client(r,w):
     future=ROUTER.pending.get(ident)
     if future and future.done():
      answer=future.result();await deliver(answer);break
-    if reply.exists():
+    if not CONNECTOR and reply.exists():
      answer=reply.read_text()[:1200];reply.unlink();await deliver(answer);break
     await asyncio.sleep(.5)
    else:
@@ -278,6 +284,7 @@ async def client(r,w):
    await say('Sorry, the local voice bridge had a problem. Please try again.')
   finally:
    if ident:
+    if CONNECTOR:CONNECTOR.turns.pop(ident,None)
     ROUTER.pending.pop(ident,None)
     if log:log.emit("turn_end",turn=ident,latency_ms=round((time.monotonic()-turn_started.pop(ident,time.monotonic()))*1000))
    if reply:reply.unlink(missing_ok=True)
@@ -339,7 +346,7 @@ async def client(r,w):
    except Exception as e:isolator.fail(type(e).__name__)
   mixer=asyncio.create_task(mix())
   watcher=asyncio.create_task(watch_route())
-  task=asyncio.create_task(say('Welcome to Shellphone!'))
+  task=asyncio.create_task(say(f'No Hands. Selected session {ROUTER.status()["session"]}.' if CONNECTOR else 'Welcome to Shellphone!'))
   while True:
    h=await asyncio.wait_for(r.readexactly(3),30);kind,n=struct.unpack('!BH',h)
    if n>19200:
@@ -412,13 +419,29 @@ async def control(reader,writer):
   req=json.loads(await asyncio.wait_for(reader.readline(),5))
   action=req['action']
   if EVENTS:EVENTS.emit('control',action=action,name=req.get('name'),mode=req.get('mode'),turn=req.get('turn'))
-  if action=='switch':
+  if action in ('sessions','pick'):
+   if not CONNECTOR or not CALL_ID:raise ValueError('No active connector call')
+   call_id=CALL_ID;generation=ROUTER.generation
+   if req.get('session')!=ROUTER.status()['session']:raise ValueError('Only the current session can choose a target')
+   choices=await CONNECTOR.sessions(call_id)
+   if CALL_ID!=call_id or ROUTER.generation!=generation:raise ValueError('Call or session changed')
+   if action=='pick':
+    target=req['target']
+    if target not in choices:raise ValueError('Choose a session from the live list')
+    alias=next((name for name,r in ROUTER.routes.items() if r['session']==target),None)
+    if alias is None:
+     alias=target
+     if alias in ROUTER.routes:raise ValueError('Session name conflicts with a registered alias')
+     ROUTER.add(alias,target,ROUTER.status()['voice'])
+    await SWITCH_CONTROL(alias)
+  elif action=='switch':
    if SWITCH_CONTROL:await SWITCH_CONTROL(req['name'],req.get('handoff'))
    else:ROUTER.switch(req['name'])
   elif action=='add':
    if req['voice']==SYSTEM_VOICE:raise ValueError('That voice is reserved for the No-Hands line; choose a different Wolt voice')
    ROUTER.add(req['name'],req['session'],req['voice'])
   elif action=='reply':
+   if CONNECTOR:raise ValueError('Use the Linphone connector reply for this call')
    ROUTER.reply(req['turn'],req['text'])
    if EVENTS:EVENTS.emit('reply_accepted',turn=req['turn'])
   elif action=='music':
@@ -443,6 +466,7 @@ async def control(reader,writer):
    MODE_CONTROL(req['name'])
   elif action!='status':raise ValueError('Unknown action')
   result=ROUTER.status();result['active_call']=busy;result['music']=RADIO.status() if RADIO else None
+  if action=='sessions':result['sessions']=choices
   result['call_mode']=MODE_CONTROL() if MODE_CONTROL else None
   result['system_voice']=SYSTEM_VOICE
   result['handoff']=dict(HANDOFF_STATUS) if HANDOFF_STATUS is not None else None
