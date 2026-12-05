@@ -1,0 +1,12 @@
+{
+  "name": "linphone",
+  "title": "No Hands",
+  "protocol": 1,
+  "command": ["{python}", "linphone_connector.py"],
+  "capabilities": ["text", "sender_session"],
+  "command_input": ["text"],
+  "events": ["command", "selection", "message"],
+  "route": [["chat_id", "call_[0-9a-f]{32}"]],
+  "secrets": [["VOICE_PROFILE", "profile"]],
+  "help": ["Ask the Wolt on the call to list sessions or switch to a named session."]
+}
