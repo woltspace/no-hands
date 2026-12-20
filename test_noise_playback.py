@@ -6,6 +6,7 @@ tmp=tempfile.TemporaryDirectory(dir=Path(__file__).parent)
 setup.ROOT=Path(tmp.name)
 p=setup.initialize('test','100.64.0.1','100.64.0.2','test-session')
 os.environ['VOICE_PROFILE']=str(p)
+os.environ['NOHANDS_SILENCE_SECONDS']='1.1'
 s=importlib.util.spec_from_file_location('bridge',Path(__file__).parent/'bridge.py');m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
 class FakeVad:
  def __init__(self,mode):pass

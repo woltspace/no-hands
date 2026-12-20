@@ -1,3 +1,4 @@
 #!/bin/bash
 # The lodge runs in Docker on this Mac: forward `woltspace ...` into the container.
-exec /usr/local/bin/docker exec -i -u node -e WOLTSPACE_WOLT_NAME=no-hands woltspace woltspace "$@"
+# NOHANDS_LODGE_CONTAINER picks another lodge's container (set per route by the bridge, see lodges.json).
+exec /usr/local/bin/docker exec -i -u node -e WOLTSPACE_WOLT_NAME=no-hands "${NOHANDS_LODGE_CONTAINER:-woltspace}" woltspace "$@"
