@@ -313,8 +313,9 @@ def handler(manager):
         def do_POST(self):
             # An unguessable header + same-origin request prevents drive-by starts/paid calls.
             origin = self.headers.get('Origin', '')
-            expected = 'http://' + self.headers.get('Host', '')
-            if not self.allowed() or origin != expected or not secrets.compare_digest(self.headers.get('X-No-Hands', ''), csrf):
+            # Behind the lodge proxy, Host is rewritten to localhost:PORT while the browser's Origin is the lodge's app subdomain; accept either, but only for hosts this app allows.
+            trusted = {'http://' + h for h in self.server.allowed_hosts}
+            if not self.allowed() or origin not in trusted or not secrets.compare_digest(self.headers.get('X-No-Hands', ''), csrf):
                 return self.respond(403, {'error': 'Reload the app on this Mac and try again.'})
             if self.headers.get('Content-Length', '0') != '0':
                 return self.respond(400, {'error': 'No request body expected.'})
