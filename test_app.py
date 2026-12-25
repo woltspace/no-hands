@@ -220,6 +220,13 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(r.status, 202)
         self.manager.action.assert_called_once_with('start')
 
+    def test_lodge_proxy_origin_accepted(self):
+        with urllib.request.urlopen(self.url + '/api/status') as r:
+            token = json.load(r)['csrf']
+        self.server.allowed_hosts.add('no-hands.localhost:7777')
+        with urllib.request.urlopen(urllib.request.Request(self.url + '/api/start', data=b'', headers={'Origin': 'http://no-hands.localhost:7777', 'X-No-Hands': token})) as r:
+            self.assertEqual(r.status, 202)
+
     def test_no_static_secret_or_path_traversal(self):
         for path in ['/.env', '/runtime/personal/profile.json', '/../.env', '/qr.png']:
             with self.assertRaises(urllib.error.HTTPError) as error:
